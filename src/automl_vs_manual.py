@@ -38,6 +38,7 @@ from sklearn.model_selection import (
 from sklearn.utils.class_weight import compute_sample_weight
 
 try:
+    from src.alerts import job_alert_lifecycle
     from src.automl_compare import (
         _available_flaml_estimators,
         measure_inference_latency_ms,
@@ -52,6 +53,7 @@ try:
         pick_champion,
     )
 except ModuleNotFoundError:
+    from alerts import job_alert_lifecycle
     from automl_compare import _available_flaml_estimators, measure_inference_latency_ms
     from train import (
         BASELINES,
@@ -365,67 +367,83 @@ def run_experiment(
     tracking_uri=None,
     base_seed=DEFAULT_BASE_SEED,
 ):
-    df = pd.read_csv(data_path)
-    X, y = df[FEATURES].values, df["target"].values
-    seeds = [base_seed + i for i in range(n_seeds)]
+    with job_alert_lifecycle(
+        "automl_vs_manual",
+        start_details=(
+            f"seeds={n_seeds} budgets={[float(b) for b in budgets]} data={data_path}"
+        ),
+    ) as hb:
+        df = pd.read_csv(data_path)
+        X, y = df[FEATURES].values, df["target"].values
+        seeds = [base_seed + i for i in range(n_seeds)]
 
-    mlflow.set_tracking_uri(
-        tracking_uri or os.environ.get("MLFLOW_TRACKING_URI", "sqlite:///mlflow.db")
-    )
-    mlflow.set_experiment(EXPERIMENT_NAME)
-
-    runs = []
-    for seed in seeds:
-        X_tr, X_te, y_tr, y_te = train_test_split(
-            X, y, test_size=0.2, random_state=seed, stratify=y
+        mlflow.set_tracking_uri(
+            tracking_uri or os.environ.get("MLFLOW_TRACKING_URI", "sqlite:///mlflow.db")
         )
-        for job in ["manual", *budgets]:
-            if job == "manual":
-                r = run_manual(X_tr, y_tr, X_te, y_te, seed, config_names)
-            else:
-                r = run_automl(X_tr, y_tr, X_te, y_te, seed, job)
-            label = r["approach"]
-            runs.append(r)
-            with mlflow.start_run(run_name=f"{label}_seed{seed}"):
-                mlflow.log_params(
-                    {"approach": label, "seed": seed, "chosen": r["chosen"]}
-                )
-                mlflow.log_metrics({m: r[m] for m in METRICS})
-            print(
-                f"seed={seed} {label:12s} chosen={r['chosen']:14s} "
-                f"test_auc={r['test_auc']:.4f} dev_time={r['dev_time_sec']:.1f}s",
-                flush=True,
+        mlflow.set_experiment(EXPERIMENT_NAME)
+
+        runs = []
+        total_jobs = len(seeds) * (1 + len(budgets))
+        step = 0
+        for seed in seeds:
+            X_tr, X_te, y_tr, y_te = train_test_split(
+                X, y, test_size=0.2, random_state=seed, stratify=y
             )
+            for job in ["manual", *budgets]:
+                step += 1
+                hb.set_status(f"step {step}/{total_jobs}: seed={seed} job={job}")
+                if job == "manual":
+                    r = run_manual(X_tr, y_tr, X_te, y_te, seed, config_names)
+                else:
+                    r = run_automl(X_tr, y_tr, X_te, y_te, seed, job)
+                label = r["approach"]
+                runs.append(r)
+                with mlflow.start_run(run_name=f"{label}_seed{seed}"):
+                    mlflow.log_params(
+                        {"approach": label, "seed": seed, "chosen": r["chosen"]}
+                    )
+                    mlflow.log_metrics({m: r[m] for m in METRICS})
+                print(
+                    f"seed={seed} {label:12s} chosen={r['chosen']:14s} "
+                    f"test_auc={r['test_auc']:.4f} dev_time={r['dev_time_sec']:.1f}s",
+                    flush=True,
+                )
 
-    summary, paired = aggregate(runs)
-    manual_tried = next(r["models_tried"] for r in runs if r["approach"] == "manual")
-    payload = {
-        "metadata": {
-            "data_path": str(data_path),
-            "dataset_rows": len(df),
-            "seeds": seeds,
-            "budgets_sec": [float(b) for b in budgets],
-            "manual_models_tried": manual_tried,
-            "cv_protocol": (
-                f"RepeatedStratifiedKFold(n_splits={CV_SPLITS}, n_repeats={CV_REPEATS})"
-            ),
-            "mlflow_experiment": EXPERIMENT_NAME,
-            "timestamp_utc": datetime.now(UTC).isoformat(),
-        },
-        "runs": runs,
-        "summary": summary,
-        "paired": paired,
-        "effort": effort_proxy(),
-    }
-    payload["conclusion"] = build_conclusion(summary, paired, len(df))
+        summary, paired = aggregate(runs)
+        manual_tried = next(
+            r["models_tried"] for r in runs if r["approach"] == "manual"
+        )
+        payload = {
+            "metadata": {
+                "data_path": str(data_path),
+                "dataset_rows": len(df),
+                "seeds": seeds,
+                "budgets_sec": [float(b) for b in budgets],
+                "manual_models_tried": manual_tried,
+                "cv_protocol": (
+                    f"RepeatedStratifiedKFold(n_splits={CV_SPLITS}, "
+                    f"n_repeats={CV_REPEATS})"
+                ),
+                "mlflow_experiment": EXPERIMENT_NAME,
+                "timestamp_utc": datetime.now(UTC).isoformat(),
+            },
+            "runs": runs,
+            "summary": summary,
+            "paired": paired,
+            "effort": effort_proxy(),
+        }
+        payload["conclusion"] = build_conclusion(summary, paired, len(df))
 
-    out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "manual_vs_automl.json").write_text(
-        json.dumps(payload, indent=2) + "\n", encoding="utf-8"
-    )
-    (out / "manual_vs_automl.md").write_text(render_markdown(payload), encoding="utf-8")
-    return payload
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "manual_vs_automl.json").write_text(
+            json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+        )
+        (out / "manual_vs_automl.md").write_text(
+            render_markdown(payload), encoding="utf-8"
+        )
+        hb.set_summary(payload["conclusion"])
+        return payload
 
 
 def parse_args(argv=None):

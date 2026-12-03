@@ -22,8 +22,10 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 try:
+    from src.alerts import job_alert_lifecycle
     from src.train import CONFIGS, CV_REPEATS, CV_SPLITS, FEATURES, build
 except ModuleNotFoundError:
+    from alerts import job_alert_lifecycle
     from train import CONFIGS, CV_REPEATS, CV_SPLITS, FEATURES, build
 
 warnings.filterwarnings("ignore")
@@ -267,85 +269,102 @@ def run_comparison(
     tracking_uri=None,
     random_state=DEFAULT_RANDOM_STATE,
 ):
-    df = pd.read_csv(data_path)
-    X, y = df[FEATURES].values, df["target"].values
-    X_tr, X_te, y_tr, y_te = train_test_split(
-        X, y, test_size=0.2, random_state=random_state, stratify=y
-    )
-    cv = RepeatedStratifiedKFold(
-        n_splits=CV_SPLITS, n_repeats=CV_REPEATS, random_state=random_state
-    )
+    with job_alert_lifecycle(
+        "automl_compare",
+        start_details=f"data={data_path} budget={time_budget}s seed={random_state}",
+    ) as hb:
+        df = pd.read_csv(data_path)
+        X, y = df[FEATURES].values, df["target"].values
+        X_tr, X_te, y_tr, y_te = train_test_split(
+            X, y, test_size=0.2, random_state=random_state, stratify=y
+        )
+        cv = RepeatedStratifiedKFold(
+            n_splits=CV_SPLITS, n_repeats=CV_REPEATS, random_state=random_state
+        )
 
-    resolved_uri = tracking_uri or os.environ.get(
-        "MLFLOW_TRACKING_URI", "sqlite:///mlflow.db"
-    )
-    mlflow.set_tracking_uri(resolved_uri)
-    mlflow.set_experiment(EXPERIMENT_NAME)
+        resolved_uri = tracking_uri or os.environ.get(
+            "MLFLOW_TRACKING_URI", "sqlite:///mlflow.db"
+        )
+        mlflow.set_tracking_uri(resolved_uri)
+        mlflow.set_experiment(EXPERIMENT_NAME)
 
-    results = [
-        _evaluate_manual_model(
+        hb.set_status(f"evaluating manual model {MANUAL_CHAMPION}")
+        champ_res = _evaluate_manual_model(
             MANUAL_CHAMPION, "manual_champion", X_tr, y_tr, X_te, y_te, cv
-        ),
-        _evaluate_manual_model(
+        )
+        hb.set_status(f"evaluating manual model {SIMPLE_MODEL}")
+        simple_res = _evaluate_manual_model(
             SIMPLE_MODEL, "manual_simple", X_tr, y_tr, X_te, y_te, cv
-        ),
-        _evaluate_manual_model(BASELINE, "manual_baseline", X_tr, y_tr, X_te, y_te, cv),
-        _evaluate_flaml(X_tr, y_tr, X_te, y_te, cv, time_budget, random_state),
-    ]
+        )
+        hb.set_status(f"evaluating manual model {BASELINE}")
+        base_res = _evaluate_manual_model(
+            BASELINE, "manual_baseline", X_tr, y_tr, X_te, y_te, cv
+        )
+        hb.set_status(f"running FLAML AutoML (budget={time_budget}s)")
+        flaml_res = _evaluate_flaml(
+            X_tr, y_tr, X_te, y_te, cv, time_budget, random_state
+        )
+        results = [champ_res, simple_res, base_res, flaml_res]
 
-    for r in results:
-        with mlflow.start_run(run_name=r["name"]):
-            mlflow.log_params(
-                {
-                    "method": r["method"],
-                    "best_estimator": r["best_estimator"],
-                    "best_config": json.dumps(r["best_config"], sort_keys=True)[:500],
-                    "cv_splits": CV_SPLITS,
-                    "cv_repeats": CV_REPEATS,
-                    "random_state": random_state,
-                    "time_budget_sec": time_budget if r["method"] == "automl" else 0,
-                }
-            )
-            mlflow.log_metrics(
-                {
-                    "cv_auc_mean": r["cv_auc_mean"],
-                    "cv_auc_std": r["cv_auc_std"],
-                    "cv_bal_acc_mean": r["cv_bal_acc_mean"],
-                    "test_roc_auc": r["test_roc_auc"],
-                    "test_bal_acc": r["test_bal_acc"],
-                    "test_f1": r["test_f1"],
-                    "train_time_sec": r["train_time_sec"],
-                    "inference_latency_ms": r["inference_latency_ms"],
-                }
-            )
+        for r in results:
+            with mlflow.start_run(run_name=r["name"]):
+                mlflow.log_params(
+                    {
+                        "method": r["method"],
+                        "best_estimator": r["best_estimator"],
+                        "best_config": json.dumps(r["best_config"], sort_keys=True)[
+                            :500
+                        ],
+                        "cv_splits": CV_SPLITS,
+                        "cv_repeats": CV_REPEATS,
+                        "random_state": random_state,
+                        "time_budget_sec": time_budget
+                        if r["method"] == "automl"
+                        else 0,
+                    }
+                )
+                mlflow.log_metrics(
+                    {
+                        "cv_auc_mean": r["cv_auc_mean"],
+                        "cv_auc_std": r["cv_auc_std"],
+                        "cv_bal_acc_mean": r["cv_bal_acc_mean"],
+                        "test_roc_auc": r["test_roc_auc"],
+                        "test_bal_acc": r["test_bal_acc"],
+                        "test_f1": r["test_f1"],
+                        "train_time_sec": r["train_time_sec"],
+                        "inference_latency_ms": r["inference_latency_ms"],
+                    }
+                )
 
-    payload = {
-        "metadata": {
-            "data_path": str(data_path),
-            "dataset_rows": len(df),
-            "train_rows": len(X_tr),
-            "test_rows": len(X_te),
-            "cv_protocol": (
-                f"RepeatedStratifiedKFold(n_splits={CV_SPLITS}, n_repeats={CV_REPEATS})"
-            ),
-            "time_budget_sec": float(time_budget),
-            "random_state": int(random_state),
-            "mlflow_experiment": EXPERIMENT_NAME,
-            "timestamp_utc": datetime.now(UTC).isoformat(),
-        },
-        "results": results,
-        "summary": _build_summary(results, len(df)),
-    }
+        payload = {
+            "metadata": {
+                "data_path": str(data_path),
+                "dataset_rows": len(df),
+                "train_rows": len(X_tr),
+                "test_rows": len(X_te),
+                "cv_protocol": (
+                    f"RepeatedStratifiedKFold(n_splits={CV_SPLITS}, "
+                    f"n_repeats={CV_REPEATS})"
+                ),
+                "time_budget_sec": float(time_budget),
+                "random_state": int(random_state),
+                "mlflow_experiment": EXPERIMENT_NAME,
+                "timestamp_utc": datetime.now(UTC).isoformat(),
+            },
+            "results": results,
+            "summary": _build_summary(results, len(df)),
+        }
 
-    out_path = Path(output_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    (out_path / "automl_comparison.json").write_text(
-        json.dumps(payload, indent=2) + "\n", encoding="utf-8"
-    )
-    (out_path / "automl_comparison.md").write_text(
-        _render_markdown(payload), encoding="utf-8"
-    )
-    return payload
+        out_path = Path(output_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        (out_path / "automl_comparison.json").write_text(
+            json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+        )
+        (out_path / "automl_comparison.md").write_text(
+            _render_markdown(payload), encoding="utf-8"
+        )
+        hb.set_summary(payload["summary"]["takeaway"])
+        return payload
 
 
 def parse_args(argv=None):

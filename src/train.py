@@ -35,6 +35,11 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 from sklearn.tree import DecisionTreeClassifier
 
+try:
+    from src.alerts import job_alert_lifecycle
+except ModuleNotFoundError:
+    from alerts import job_alert_lifecycle
+
 warnings.filterwarnings("ignore")
 
 FEATURES = [
@@ -182,79 +187,94 @@ def pick_champion(rows):
 
 
 def train():
-    df = pd.read_csv("data/processed.csv")
-    X, y = df[FEATURES].values, df["target"].values
-    X_tr, X_te, y_tr, y_te = train_test_split(
-        X, y, test_size=0.2, random_state=42, stratify=y
-    )
-    cv = RepeatedStratifiedKFold(
-        n_splits=CV_SPLITS, n_repeats=CV_REPEATS, random_state=42
-    )
-    scoring = {
-        "auc": "roc_auc",
-        "bal_acc": "balanced_accuracy",
-        "f1_macro": "f1_macro",
-        "f1": make_scorer(f1_score, zero_division=0),
-    }
-
-    mlflow.set_tracking_uri("sqlite:///mlflow.db")
-    mlflow.set_experiment("admission-prediction-3k")
-
-    data_sha = _sha256("data/processed.csv")
-    commit = _git_commit()
-    rows = []
-    fitted = {}
-    run_ids = {}
-    for name, family, params in CONFIGS:
-        with mlflow.start_run(run_name=name) as run:
-            run_ids[name] = run.info.run_id
-            mlflow.set_tag("git_commit", commit)
-            mlflow.log_params(
-                {
-                    "data_sha256": data_sha,
-                    "n_rows": len(df),
-                    "n_features": len(FEATURES),
-                }
-            )
-            mlflow.log_param("family", family)
-            mlflow.log_params({k: str(v) for k, v in params.items()})
-
-            model = build(family, params)
-            res = cross_validate(model, X_tr, y_tr, cv=cv, scoring=scoring)
-            cv_auc = res["test_auc"].mean()
-            cv_auc_std = res["test_auc"].std()
-            cv_bal = res["test_bal_acc"].mean()
-            mlflow.log_metric("cv_auc", cv_auc)
-            mlflow.log_metric("cv_auc_std", cv_auc_std)
-            mlflow.log_metric("cv_bal_acc", cv_bal)
-            mlflow.log_metric("cv_f1_macro", res["test_f1_macro"].mean())
-            mlflow.log_metric("cv_f1", res["test_f1"].mean())
-
-            model.fit(X_tr, y_tr)
-            pred = model.predict(X_te)
-            test_auc = roc_auc_score(y_te, model.predict_proba(X_te)[:, 1])
-            test_bal = balanced_accuracy_score(y_te, pred)
-            mlflow.log_metric("test_auc", test_auc)
-            mlflow.log_metric("test_bal_acc", test_bal)
-            mlflow.log_metric("test_f1", f1_score(y_te, pred, zero_division=0))
-
-            rows.append((name, family, cv_auc, cv_auc_std, cv_bal, test_auc, test_bal))
-            fitted[name] = model
-            print(f"{name:20s} cv_auc={cv_auc:.4f} cv_bal_acc={cv_bal:.4f}", flush=True)
-
-    champion = pick_champion(rows)
-    MlflowClient().set_tag(run_ids[champion[0]], "champion", "true")
-    os.makedirs("models", exist_ok=True)
-    with open("models/model.pkl", "wb") as f:
-        pickle.dump(fitted[champion[0]], f)
-
-    print("\nRanking by CV ROC-AUC:")
-    for r in sorted(rows, key=lambda r: r[2], reverse=True):
-        print(
-            f"{r[0]:20s} {r[1]:9s} cv_auc={r[2]:.4f} (+/-{r[3]:.4f}) "
-            f"cv_bal_acc={r[4]:.4f} test_auc={r[5]:.4f} test_bal_acc={r[6]:.4f}"
+    with job_alert_lifecycle(
+        "train",
+        start_details=f"models={len(CONFIGS)} data=data/processed.csv",
+    ) as hb:
+        df = pd.read_csv("data/processed.csv")
+        X, y = df[FEATURES].values, df["target"].values
+        X_tr, X_te, y_tr, y_te = train_test_split(
+            X, y, test_size=0.2, random_state=42, stratify=y
         )
-    print(f"\nChampion: {champion[0]} (CV ROC-AUC {champion[2]:.4f})")
+        cv = RepeatedStratifiedKFold(
+            n_splits=CV_SPLITS, n_repeats=CV_REPEATS, random_state=42
+        )
+        scoring = {
+            "auc": "roc_auc",
+            "bal_acc": "balanced_accuracy",
+            "f1_macro": "f1_macro",
+            "f1": make_scorer(f1_score, zero_division=0),
+        }
+
+        mlflow.set_tracking_uri("sqlite:///mlflow.db")
+        mlflow.set_experiment("admission-prediction-3k")
+
+        data_sha = _sha256("data/processed.csv")
+        commit = _git_commit()
+        rows = []
+        fitted = {}
+        run_ids = {}
+        for idx, (name, family, params) in enumerate(CONFIGS, start=1):
+            hb.set_status(f"evaluating {idx}/{len(CONFIGS)}: {name}")
+            with mlflow.start_run(run_name=name) as run:
+                run_ids[name] = run.info.run_id
+                mlflow.set_tag("git_commit", commit)
+                mlflow.log_params(
+                    {
+                        "data_sha256": data_sha,
+                        "n_rows": len(df),
+                        "n_features": len(FEATURES),
+                    }
+                )
+                mlflow.log_param("family", family)
+                mlflow.log_params({k: str(v) for k, v in params.items()})
+
+                model = build(family, params)
+                res = cross_validate(model, X_tr, y_tr, cv=cv, scoring=scoring)
+                cv_auc = res["test_auc"].mean()
+                cv_auc_std = res["test_auc"].std()
+                cv_bal = res["test_bal_acc"].mean()
+                mlflow.log_metric("cv_auc", cv_auc)
+                mlflow.log_metric("cv_auc_std", cv_auc_std)
+                mlflow.log_metric("cv_bal_acc", cv_bal)
+                mlflow.log_metric("cv_f1_macro", res["test_f1_macro"].mean())
+                mlflow.log_metric("cv_f1", res["test_f1"].mean())
+
+                model.fit(X_tr, y_tr)
+                pred = model.predict(X_te)
+                test_auc = roc_auc_score(y_te, model.predict_proba(X_te)[:, 1])
+                test_bal = balanced_accuracy_score(y_te, pred)
+                mlflow.log_metric("test_auc", test_auc)
+                mlflow.log_metric("test_bal_acc", test_bal)
+                mlflow.log_metric("test_f1", f1_score(y_te, pred, zero_division=0))
+
+                rows.append(
+                    (name, family, cv_auc, cv_auc_std, cv_bal, test_auc, test_bal)
+                )
+                fitted[name] = model
+                print(
+                    f"{name:20s} cv_auc={cv_auc:.4f} cv_bal_acc={cv_bal:.4f}",
+                    flush=True,
+                )
+
+        champion = pick_champion(rows)
+        MlflowClient().set_tag(run_ids[champion[0]], "champion", "true")
+        os.makedirs("models", exist_ok=True)
+        with open("models/model.pkl", "wb") as f:
+            pickle.dump(fitted[champion[0]], f)
+
+        hb.set_summary(
+            f"Champion: {champion[0]} (CV ROC-AUC {champion[2]:.4f}, "
+            f"test ROC-AUC {champion[5]:.4f})"
+        )
+
+        print("\nRanking by CV ROC-AUC:")
+        for r in sorted(rows, key=lambda r: r[2], reverse=True):
+            print(
+                f"{r[0]:20s} {r[1]:9s} cv_auc={r[2]:.4f} (+/-{r[3]:.4f}) "
+                f"cv_bal_acc={r[4]:.4f} test_auc={r[5]:.4f} test_bal_acc={r[6]:.4f}"
+            )
+        print(f"\nChampion: {champion[0]} (CV ROC-AUC {champion[2]:.4f})")
 
 
 if __name__ == "__main__":

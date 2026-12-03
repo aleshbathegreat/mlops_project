@@ -264,18 +264,56 @@ the manual pipeline remains preferable for final model selection.
   and HTTP `422` validation behavior.
 - Finalize the live EC2 + MLflow demo walkthrough for final evaluation.
 
+## Email Alerts & Job Heartbeats (Resend)
+
+Training and AutoML scripts (`src/train.py`, `src/automl_compare.py`,
+`src/automl_vs_manual.py`) use [`src/alerts.py`](src/alerts.py) to emit
+lifecycle emails (`STARTED`, periodic `HEARTBEAT`, `COMPLETED`, `FAILED`) via
+the Resend Python SDK when `ALERT_EMAIL_ENABLED=true`. When disabled (the
+default), alerting is an instant no-op so local runs and CI stay fast and
+offline.
+
+1. Copy `.env.example` to `.env` (`.env` is gitignored; never commit secrets):
+
+   ```bash
+   cp .env.example .env
+   ```
+
+2. Populate placeholder variables in `.env`:
+   - `ALERT_EMAIL_ENABLED=true`
+   - `RESEND_API_KEY=re_your_api_key_here`
+   - `ALERT_FROM_EMAIL=MLOps Alerts <alerts@example.com>`
+   - `ALERT_TO_EMAIL=you@example.com` (comma-separated for multiple recipients)
+   - `ALERT_HEARTBEAT_INTERVAL_SEC=300` (daemon heartbeat interval in seconds)
+
+3. Optional live API polling (`scripts/poll_live_api.py`): polls `/health` and
+   `/stats` on a running local or EC2 service and sends a `[MLOps][ALERT]` email
+   on downtime or latency/error-rate threshold breaches:
+
+   ```bash
+   # Single-shot check (suitable for cron; exits 1 on alert)
+   python scripts/poll_live_api.py --base-url http://127.0.0.1:8000
+
+   # Continuous polling every 60s with a 5-minute alert cooldown
+   python scripts/poll_live_api.py --base-url http://<EC2_PUBLIC_IP>:8000 --interval 60 --cooldown 300
+   ```
+
 ## Tests and CI
 
-`pytest` runs 15 tests across two test modules:
+`pytest` runs offline unit tests across four test modules:
 
-- [tests/test_app.py](tests/test_app.py) (13 tests): `/health`, `/predict`
-  (valid, wrong-type `422`, out-of-range `422`), `/stats` schema and request
-  counter/latency tracking, structured logging (`startup`/`shutdown`, `request`,
-  `prediction`, `validation_error`, `error`), model loading, and `prepare_data`
-  validation on `data/Large_Dataset.csv` (2,999 unique records).
-- [tests/test_automl_compare.py](tests/test_automl_compare.py) (2 tests): CLI
+- [tests/test_app.py](tests/test_app.py): `/health`, `/predict`
+  (valid, wrong-type `422`, out-of-range `422`), `/stats` schema, error count,
+  p95 latency, admit rate, CORS headers, structured logging, model loading, and
+  `prepare_data` validation on `data/Large_Dataset.csv` (2,999 unique records).
+- [tests/test_automl_compare.py](tests/test_automl_compare.py): CLI
   argument parsing and fast (`--time-budget 2`) end-to-end AutoML comparison
   using isolated temporary outputs and MLflow DB.
+- [tests/test_automl_vs_manual.py](tests/test_automl_vs_manual.py): multi-seed
+  experiment orchestration, paired verdicts, and small end-to-end run.
+- [tests/test_alerts.py](tests/test_alerts.py): mocked `resend.Emails.send`,
+  `PeriodicHeartbeat`, `job_alert_lifecycle`, and `scripts/poll_live_api.py`
+  checks (zero external network calls).
 
 GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs separate
 `lint` (`ruff check .`, `ruff format --check .`), `test` (`prepare_data.py`,
@@ -289,11 +327,17 @@ on every push and pull request to `main` and `milestone_1`.
 src/prepare_data.py          data cleaning and validation
 src/train.py                 20-model comparison, MLflow logging, champion selection
 src/automl_compare.py        bounded FLAML AutoML vs. manual benchmark + MLflow/reports
+src/automl_vs_manual.py      multi-seed FLAML vs. manual experiment runner
+src/alerts.py                Resend email alerts, PeriodicHeartbeat, job_alert_lifecycle
 src/app.py                   FastAPI service (/health, /predict, /stats, /docs)
+scripts/poll_live_api.py     optional live /health and /stats threshold poller
 dashboard/index.html         zero-dependency interactive monitoring & prediction dashboard
 tests/test_app.py            API, monitoring, and data validation tests
 tests/test_automl_compare.py fast AutoML comparison unit tests
+tests/test_automl_vs_manual.py multi-seed AutoML vs. manual unit tests
+tests/test_alerts.py         offline mocked Resend alert, heartbeat, and poller tests
 reports/                     AutoML vs. manual comparison Markdown and JSON reports
+.env.example                 placeholder alerting & poller environment configuration
 Dockerfile                   reproducible container image with HEALTHCHECK
 .dockerignore                build context exclusions
 .github/workflows/ci.yml     GitHub Actions lint, test, and Docker smoke-test pipeline
